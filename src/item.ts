@@ -33,6 +33,15 @@ export class Item {
    * BinResult.fittedItems and from utilization volume.
    */
   isObstacle = false;
+  /**
+   * @internal
+   * Query stamp used by Bin's spatial index to dedupe hits.
+   */
+  spatialStamp = 0;
+
+  /** Rotated dimensions for all 6 rotations, computed once on first use. */
+  private dimsCache: Vec3[] | null = null;
+  private shapeKeyCache: string | null = null;
 
   constructor(input: ItemInput, numberOfDecimals: number = DEFAULT_NUMBER_OF_DECIMALS) {
     this.partno = input.partno;
@@ -57,15 +66,31 @@ export class Item {
   }
 
   getDimension(): Vec3 {
-    const [w, h, d] = this.baseWhd;
-    switch (this.rotationType) {
-      case RotationType.WHD: return [w, h, d];
-      case RotationType.HWD: return [h, w, d];
-      case RotationType.HDW: return [h, d, w];
-      case RotationType.DHW: return [d, h, w];
-      case RotationType.DWH: return [d, w, h];
-      case RotationType.WDH: return [w, d, h];
+    if (!this.dimsCache) {
+      const [w, h, d] = this.baseWhd;
+      this.dimsCache = [
+        [w, h, d],
+        [h, w, d],
+        [h, d, w],
+        [d, h, w],
+        [d, w, h],
+        [w, d, h],
+      ];
     }
+    return this.dimsCache[this.rotationType];
+  }
+
+  /**
+   * @internal
+   * Key for geometry/rotation options. Two items with the same key have
+   * identical candidate geometry, so Bin can share placement-failure
+   * memoization between them.
+   */
+  getShapeKey(): string {
+    if (!this.shapeKeyCache) {
+      this.shapeKeyCache = `${this.baseWhd[0]},${this.baseWhd[1]},${this.baseWhd[2]},${this.updown ? 1 : 0}`;
+    }
+    return this.shapeKeyCache;
   }
 
   getAllowedRotations(): readonly RotationType[] {
