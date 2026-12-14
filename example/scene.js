@@ -2,6 +2,15 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 const BIN_GAP = 8;       // spacing between bins along X
+export const MAX_LOAD_ORDER_LABELS = 500;
+
+// Unit-cube edges as (x1,y1,z1, x2,y2,z2) with coordinates in {0,1}.
+const BOX_EDGES = [
+  [0, 0, 0, 1, 0, 0], [0, 1, 0, 1, 1, 0], [0, 0, 1, 1, 0, 1], [0, 1, 1, 1, 1, 1],
+  [0, 0, 0, 0, 1, 0], [1, 0, 0, 1, 1, 0], [0, 0, 1, 0, 1, 1], [1, 0, 1, 1, 1, 1],
+  [0, 0, 0, 0, 0, 1], [1, 0, 0, 1, 0, 1], [0, 1, 0, 0, 1, 1], [1, 1, 0, 1, 1, 1],
+];
+
 
 /**
  * Create a billboard text sprite sized to fit `text`. The returned sprite has
@@ -106,7 +115,7 @@ export class Scene {
     this.camera.position.set(80, 60, 80);
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-    this.renderer.setPixelRatio(window.devicePixelRatio);
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
@@ -129,10 +138,13 @@ export class Scene {
     this.scene.add(this.labelsGroup);
 
     this.labelsVisible = false;
+    this.labelSpecs = [];
+    this.dirty = false;
+    this.frameHandle = 0;
 
+    this.controls.addEventListener('change', () => this.requestRender());
     window.addEventListener('resize', () => this.onResize());
     this.onResize();
-    this.animate();
   }
 
   onResize() {
@@ -140,28 +152,70 @@ export class Scene {
     this.renderer.setSize(rect.width, rect.height, false);
     this.camera.aspect = rect.width / rect.height;
     this.camera.updateProjectionMatrix();
+    this.requestRender();
   }
 
-  animate() {
-    requestAnimationFrame(() => this.animate());
+  requestRender() {
+    this.dirty = true;
+    if (this.frameHandle) return;
+    this.frameHandle = requestAnimationFrame(() => this.tick());
+  }
+
+  tick() {
+    this.frameHandle = 0;
     this.controls.update();
+    if (!this.dirty) return;
+    this.dirty = false;
     this.renderer.render(this.scene, this.camera);
+  }
+
+  disposeObject(object) {
+    object.traverse((child) => {
+      if (child.isSprite) {
+        // Sprite geometry is shared by every sprite; only dispose its material.
+        child.material?.map?.dispose?.();
+        child.material?.dispose?.();
+        return;
+      }
+      child.geometry?.dispose?.();
+      const materials = Array.isArray(child.material)
+        ? child.material
+        : child.material
+          ? [child.material]
+          : [];
+      for (const material of materials) {
+        material.map?.dispose?.();
+        material.dispose?.();
+      }
+    });
   }
 
   clear() {
     for (const group of [this.contentGroup, this.labelsGroup]) {
       while (group.children.length) {
-        const c = group.children.pop();
-        c.geometry?.dispose?.();
-        c.material?.dispose?.();
-        c.material?.map?.dispose?.();
+        const child = group.children[0];
+        group.remove(child);
+        this.disposeObject(child);
       }
+    }
+    this.labelSpecs = [];
+  }
+
+  ensureLabels() {
+    if (this.labelsGroup.children.length > 0) return;
+    for (const spec of this.labelSpecs) {
+      const label = makeSpriteLabel(String(spec.loadOrder));
+      setLabelHeight(label, spec.height);
+      label.position.set(spec.x, spec.y, spec.z);
+      this.labelsGroup.add(label);
     }
   }
 
   setLabelsVisible(visible) {
     this.labelsVisible = visible;
     this.labelsGroup.visible = visible;
+    if (visible) this.ensureLabels();
+    this.requestRender();
   }
 
   /**
@@ -171,7 +225,10 @@ export class Scene {
    */
   render(result, binInputs = []) {
     this.clear();
-    if (!result || !result.bins || result.bins.length === 0) return;
+    if (!result || !result.bins || result.bins.length === 0) {
+      this.requestRender();
+      return;
+    }
 
     // Map BinInput by partno so we can look up corner/obstacles by bin.
     const inputByPartno = new Map();
@@ -180,7 +237,6 @@ export class Scene {
     // Layout bins along X with a gap.
     let cursorX = 0;
     let maxExtent = 0;
-    const groupColors = new Map();
 
     for (const bin of result.bins) {
       const [bw, bh, bd] = bin.whd;
@@ -224,42 +280,94 @@ export class Scene {
         }
       }
 
-      // Items inside the bin
-      for (const item of bin.fittedItems) {
-        const [iw, ih, id] = item.rotatedWhd;
-        const [px, py, pz] = item.position;
-
-        let color = item.color || '#888888';
-        if (item.partno && item.partno.startsWith('__group:')) color = hashColor(item.partno);
-
-        const mat = new THREE.MeshLambertMaterial({
-          color,
+      // Cargo items. One instanced mesh per bin keeps box draw calls constant
+      // regardless of item count; all box outlines share one merged
+      // LineSegments geometry per bin.
+      const items = bin.fittedItems;
+      if (items.length > 0) {
+        const cargoGeometry = new THREE.BoxGeometry(1, 1, 1);
+        const cargoMaterial = new THREE.MeshLambertMaterial({
           transparent: true,
           opacity: 0.9,
         });
-        const geom = new THREE.BoxGeometry(iw, ih, id);
-        const mesh = new THREE.Mesh(geom, mat);
-        mesh.position.set(px + iw / 2, py + ih / 2, pz + id / 2);
-        binBase.add(mesh);
+        const cargo = new THREE.InstancedMesh(cargoGeometry, cargoMaterial, items.length);
+        cargo.instanceMatrix.setUsage(THREE.StaticDrawUsage);
 
-        // Outline
-        const edgesGeom = new THREE.EdgesGeometry(geom);
-        const outline = new THREE.LineSegments(
-          edgesGeom,
-          new THREE.LineBasicMaterial({
-            color: item.fragile ? 0xff5252 : item.nonStackable ? 0xffcc66 : 0x0a0c12,
-            linewidth: 1,
-          }),
+        const outlinePositions = new Float32Array(items.length * 24 * 3);
+        const outlineColors = new Float32Array(items.length * 24 * 3);
+        const matrix = new THREE.Matrix4();
+        const position = new THREE.Vector3();
+        const scale = new THREE.Vector3();
+        const quaternion = new THREE.Quaternion();
+        const color = new THREE.Color();
+        let outlineOffset = 0;
+        let instanceIndex = 0;
+
+        for (const item of items) {
+          const [iw, ih, id] = item.rotatedWhd;
+          const [px, py, pz] = item.position;
+
+          let itemColor = item.color || '#888888';
+          if (item.partno && item.partno.startsWith('__group:')) itemColor = hashColor(item.partno);
+
+          position.set(px + iw / 2, py + ih / 2, pz + id / 2);
+          scale.set(iw, ih, id);
+          matrix.compose(position, quaternion, scale);
+          cargo.setMatrixAt(instanceIndex, matrix);
+          color.set(itemColor);
+          cargo.setColorAt(instanceIndex, color);
+          instanceIndex += 1;
+
+          // Outline: 12 unit-box edges, expanded to this item's box and
+          // colored red for fragile / yellow for non-stackable cargo.
+          const outlineColor = new THREE.Color(
+            item.fragile ? 0xff5252 : item.nonStackable ? 0xffcc66 : 0x0a0c12,
+          );
+          for (const edge of BOX_EDGES) {
+            for (let end = 0; end < 2; end++) {
+              const ox = end === 0 ? edge[0] : edge[3];
+              const oy = end === 0 ? edge[1] : edge[4];
+              const oz = end === 0 ? edge[2] : edge[5];
+              outlinePositions[outlineOffset] = px + ox * iw;
+              outlinePositions[outlineOffset + 1] = py + oy * ih;
+              outlinePositions[outlineOffset + 2] = pz + oz * id;
+              outlineColors[outlineOffset] = outlineColor.r;
+              outlineColors[outlineOffset + 1] = outlineColor.g;
+              outlineColors[outlineOffset + 2] = outlineColor.b;
+              outlineOffset += 3;
+            }
+          }
+
+          // Load-order labels are only sprites for the first N items; the
+          // UI disables the toggle entirely above this limit.
+          if (this.labelSpecs.length < MAX_LOAD_ORDER_LABELS) {
+            const lblHeight = Math.max(1.2, Math.min(iw, id) * 0.4);
+            this.labelSpecs.push({
+              loadOrder: item.loadOrder,
+              height: lblHeight,
+              // labelsGroup lives at the scene root, so include the bin offset.
+              x: cursorX + px + iw / 2,
+              y: py + ih + lblHeight * 0.7,
+              z: -bd / 2 + pz + id / 2,
+            });
+          }
+        }
+
+        cargo.instanceMatrix.needsUpdate = true;
+        if (cargo.instanceColor) cargo.instanceColor.needsUpdate = true;
+        cargo.computeBoundingBox?.();
+        cargo.computeBoundingSphere?.();
+        binBase.add(cargo);
+
+        const outlineGeometry = new THREE.BufferGeometry();
+        outlineGeometry.setAttribute('position', new THREE.BufferAttribute(outlinePositions, 3));
+        outlineGeometry.setAttribute('color', new THREE.BufferAttribute(outlineColors, 3));
+        binBase.add(
+          new THREE.LineSegments(
+            outlineGeometry,
+            new THREE.LineBasicMaterial({ vertexColors: true }),
+          ),
         );
-        outline.position.copy(mesh.position);
-        binBase.add(outline);
-
-        // Load order label
-        const lbl = makeSpriteLabel(String(item.loadOrder));
-        const lblHeight = Math.max(1.2, Math.min(iw, id) * 0.4);
-        setLabelHeight(lbl, lblHeight);
-        lbl.position.set(px + iw / 2, py + ih + lblHeight * 0.7, pz + id / 2);
-        this.labelsGroup.add(lbl);
       }
 
       cursorX += bw + BIN_GAP;
@@ -267,14 +375,25 @@ export class Scene {
     }
 
     this.labelsGroup.visible = this.labelsVisible;
+    if (this.labelsVisible) this.ensureLabels();
     this.fitCameraToContent(cursorX, maxExtent);
+    this.requestRender();
   }
 
   fitCameraToContent(totalWidth, maxExtent) {
     const dist = Math.max(totalWidth, maxExtent) * 1.4 + 20;
     this.camera.position.set(totalWidth * 0.6, dist * 0.6, dist);
     this.controls.target.set(totalWidth / 2 - BIN_GAP / 2, maxExtent * 0.3, 0);
+    this.updateClipPlanes(dist);
     this.controls.update();
+  }
+
+  updateClipPlanes(dist) {
+    // Large containers (e.g. a 12m one in demo units) sit far beyond the
+    // original far=5000 plane, which clips the whole scene to black.
+    this.camera.near = Math.max(0.1, dist / 1000);
+    this.camera.far = Math.max(5000, dist * 4);
+    this.camera.updateProjectionMatrix();
   }
 
   resetCamera() {
@@ -283,6 +402,7 @@ export class Scene {
     if (box.isEmpty()) {
       this.camera.position.set(80, 60, 80);
       this.controls.target.set(0, 10, 0);
+      this.updateClipPlanes(50);
     } else {
       const center = new THREE.Vector3();
       box.getCenter(center);
@@ -292,7 +412,9 @@ export class Scene {
       const dist = maxDim * 1.6 + 20;
       this.camera.position.set(center.x + dist * 0.6, center.y + dist * 0.6, center.z + dist);
       this.controls.target.copy(center);
+      this.updateClipPlanes(dist);
     }
     this.controls.update();
+    this.requestRender();
   }
 }

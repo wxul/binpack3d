@@ -46,6 +46,28 @@ describe('pack — single bin', () => {
   });
 });
 
+describe('pack — repeated item shapes', () => {
+  it('packs hundreds of repeated sizes in one bin', () => {
+    const shapes = [
+      [600, 400, 400],
+      [400, 300, 200],
+      [300, 200, 200],
+    ] as const;
+    const items = Array.from({ length: 300 }, (_, i) => ({
+      partno: `box-${i}`,
+      whd: shapes[i % shapes.length],
+      weight: 5,
+    }));
+    const result = pack({
+      bins: [{ partno: 'container', whd: [12000, 2400, 2600], maxWeight: 1e9 }],
+      items,
+      options: { numberOfDecimals: 0 },
+    });
+    expect(result.bins[0].fittedItems).toHaveLength(300);
+    expect(result.unfitItems).toHaveLength(0);
+  });
+});
+
 describe('pack — multi-bin distribute', () => {
   it('distributes items across bins when distributeItems=true', () => {
     const result = pack({
@@ -93,6 +115,22 @@ describe('pack — binding', () => {
     // Both must be unfit (binding broken) since they can't co-locate
     expect(result.unfitItems).toHaveLength(2);
     expect(result.unfitItems.every((u) => u.reason === 'binding_broken')).toBe(true);
+  });
+
+  it('restores placement state after a rejected group', () => {
+    const result = pack({
+      bins: [{ partno: 'B1', whd: [50, 50, 50], maxWeight: 1000 }],
+      items: [
+        { partno: 'G1', whd: [50, 50, 50], weight: 1, group: 'g1' },
+        { partno: 'G2', whd: [50, 50, 50], weight: 1, group: 'g1' },
+        { partno: 'loose', whd: [50, 50, 50], weight: 1 },
+      ],
+      options: { numberOfDecimals: 0 },
+    });
+    // The rejected group must not leave its first item in the bin's spatial
+    // index — the ungrouped item still needs the freed space.
+    expect(result.bins[0].fittedItems.map((i) => i.partno)).toEqual(['loose']);
+    expect(result.unfitItems.map((u) => u.partno).sort()).toEqual(['G1', 'G2']);
   });
 });
 

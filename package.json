@@ -37,6 +37,7 @@
     "build": "tsc",
     "test": "vitest run",
     "test:watch": "vitest",
+    "bench": "npm run build && node scripts/bench.mjs",
     "build:example": "npm run build && rm -rf _site && mkdir -p _site/dist && cp -r example/. _site/ && cp -r dist/. _site/dist/",
     "preview:example": "npm run build:example && node scripts/serve.mjs",
     "prepublishOnly": "npm run build"

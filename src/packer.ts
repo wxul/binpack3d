@@ -128,6 +128,7 @@ export function pack(input: PackInput): PackResult {
     // they participate in every overlap check. Idempotent — safe to call from
     // both pack() and direct Bin usage.
     bin.injectObstacles();
+    bin.prepareSpatialIndex(Math.max(1, input.items.length));
 
     // Try each group as an atomic unit
     for (const [key, members] of groups) {
@@ -164,6 +165,7 @@ export function pack(input: PackInput): PackResult {
       if (rejected.length > 0) {
         // Revert any partial placements; try this group in the next bin
         bin.items = snapshotItems;
+        bin.rebuildSpatialIndex();
       } else {
         placedGroups.add(key);
       }

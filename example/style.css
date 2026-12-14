@@ -285,6 +285,11 @@ textarea::-webkit-scrollbar-thumb:hover { background: #3a425e; }
   gap: 4px;
   color: var(--text-muted);
 }
+.pack-status {
+  color: var(--warn);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
 
 .bin-card {
   background: #131623;

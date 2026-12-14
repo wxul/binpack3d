@@ -1,6 +1,5 @@
-import { pack } from 'binpack3d';
 import { presets } from './presets.js';
-import { Scene } from './scene.js';
+import { Scene, MAX_LOAD_ORDER_LABELS } from './scene.js';
 
 const els = {
   preset: document.getElementById('preset'),
@@ -14,11 +13,16 @@ const els = {
   resetCamera: document.getElementById('reset-camera'),
   toggleLabels: document.getElementById('toggle-labels'),
   canvas: document.getElementById('canvas'),
+  packStatus: document.getElementById('pack-status'),
   binSummary: document.getElementById('bin-summary'),
   unfitSummary: document.getElementById('unfit-summary'),
 };
 
 const scene = new Scene(els.canvas);
+
+let packWorker = null;
+let requestSeq = 0;
+let activeRequestId = 0;
 
 function loadPreset(id) {
   const p = presets.find((x) => x.id === id);
@@ -51,7 +55,39 @@ function clearError() {
   els.parseError.textContent = '';
 }
 
+function setBusy(busy) {
+  els.pack.textContent = busy ? 'Packing…' : 'Pack ▶';
+  els.pack.setAttribute('aria-busy', String(busy));
+  els.packStatus.hidden = !busy;
+}
+
+function cancelPendingPack() {
+  if (packWorker) {
+    // A synchronous pack() cannot be interrupted cooperatively; terminating
+    // the worker is the only way to cancel an in-flight run.
+    packWorker.terminate();
+    packWorker = null;
+  }
+  activeRequestId = 0;
+  setBusy(false);
+}
+
+function updateLabelControls(result) {
+  const totalItems = result.bins.reduce((sum, bin) => sum + bin.fittedItems.length, 0);
+  const tooMany = totalItems > MAX_LOAD_ORDER_LABELS;
+  els.toggleLabels.disabled = tooMany;
+  els.toggleLabels.title = tooMany
+    ? `Load-order labels are disabled above ${MAX_LOAD_ORDER_LABELS} items`
+    : '';
+  if (tooMany && els.toggleLabels.checked) {
+    els.toggleLabels.checked = false;
+    scene.setLabelsVisible(false);
+  }
+}
+
 function runPack() {
+  cancelPendingPack();
+
   let bins, items;
   try {
     bins = JSON.parse(els.binsInput.value);
@@ -72,16 +108,48 @@ function runPack() {
     numberOfDecimals: Number(els.decimals.value) || 0,
   };
 
-  let result;
+  const requestId = ++requestSeq;
+  activeRequestId = requestId;
+  setBusy(true);
+
+  let worker;
   try {
-    result = pack({ bins, items, options });
+    worker = new Worker(new URL('./pack.worker.js', import.meta.url), { type: 'module' });
   } catch (err) {
-    showError(`pack() threw: ${err.message}`);
+    activeRequestId = 0;
+    setBusy(false);
+    showError(`Worker failed to start: ${err instanceof Error ? err.message : String(err)}`);
     return;
   }
+  packWorker = worker;
 
-  scene.render(result, bins);
-  renderSummary(result);
+  worker.addEventListener('message', (event) => {
+    if (requestId !== activeRequestId) return;
+    activeRequestId = 0;
+    packWorker = null;
+    worker.terminate();
+    setBusy(false);
+
+    const { ok, result, error } = event.data;
+    if (!ok) {
+      showError(`pack() threw: ${error}`);
+      return;
+    }
+    updateLabelControls(result);
+    scene.render(result, bins);
+    renderSummary(result);
+  });
+
+  worker.addEventListener('error', (event) => {
+    if (requestId !== activeRequestId) return;
+    activeRequestId = 0;
+    packWorker = null;
+    worker.terminate();
+    setBusy(false);
+    showError(`Worker error: ${event.message || 'failed to load pack.worker.js'}`);
+  });
+
+  worker.postMessage({ id: requestId, input: { bins, items, options } });
 }
 
 function renderSummary(result) {

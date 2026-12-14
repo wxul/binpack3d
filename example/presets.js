@@ -171,6 +171,32 @@ export const presets = [
   })(),
 
   {
+    id: 'large-cargo',
+    label: 'Large cargo (3000 boxes, 3 shapes)',
+    description: 'Three thousand repeated-shape boxes in a 12m container. Exercises the large-input packer path, Worker execution, instanced rendering, and the load-order label limit.',
+    bins: [
+      { partno: 'container', whd: [12000, 2400, 2600], maxWeight: 1e9 },
+    ],
+    items: (() => {
+      const shapes = [
+        { whd: [400, 300, 200], color: '#4f8cff' },
+        { whd: [300, 200, 200], color: '#ff70b3' },
+        { whd: [200, 200, 150], color: '#7cd14d' },
+      ];
+      return Array.from({ length: 3000 }, (_, i) => {
+        const shape = shapes[i % shapes.length];
+        return {
+          partno: `box-${i}`,
+          whd: shape.whd,
+          weight: 5,
+          color: shape.color,
+        };
+      });
+    })(),
+    options: { biggerFirst: true, distributeItems: false, numberOfDecimals: 0 },
+  },
+
+  {
     id: 'upright',
     label: 'Upright only (updown: false)',
     description: 'These items cannot lie on their side — only 2 rotations are tried.',
